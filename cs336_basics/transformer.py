@@ -1,3 +1,5 @@
+import typing
+import os
 import torch
 from torch import nn
 import math
@@ -32,6 +34,7 @@ class Embedding(nn.Module):
         self.weight = nn.Parameter(embeddings, requires_grad=True)
     def forward(self,token_ids: torch.Tensor)->torch.Tensor:
         return self.weight[token_ids]
+
 class RMSNorm(nn.Module):
     def __init__(self,d_model:int,eps:float=1e-5,device=None,dtype=None):
         super(RMSNorm, self).__init__()
@@ -60,7 +63,10 @@ class SwiGLU(nn.Module):
     def forward(self,x:torch.Tensor)->torch.Tensor:
         gate = self.w1(x)
         up = self.w3(x)
-        return self.w2(gate * torch.sigmoid(gate) * up)
+        return self.w2(silu(gate) * up)
+
+def silu(z:torch.Tensor)->torch.Tensor:
+    return z*torch.sigmoid(z)
 
 class RoPE(nn.Module):
     def __init__(self,theta:float,d_k:int,max_seq_len:int,device=None):
@@ -150,81 +156,116 @@ class TransformerLM(nn.Module):
     def __init__(self,vocab_size:int,context_length:int,num_layers:int,d_model:int,num_heads:int,theta:float,d_ff:int=None,device=None,dtype=None):
         super(TransformerLM, self).__init__()
         self.num_layers=num_layers
-        self.embed=Embedding(vocab_size,d_model,device=device,dtype=dtype)
-        self.norm=RMSNorm(d_model,device=device,dtype=dtype)
-        self.linear=Linear(d_model,vocab_size,device=device,dtype=dtype)
+        self.context_length=context_length
+        self.token_embeddings=Embedding(vocab_size,d_model,device=device,dtype=dtype)
         self.layers=nn.ModuleList([TransformerBlock(d_model,num_heads,theta,context_length,d_ff,device,dtype) for _ in range(num_layers)])
+        self.ln_final=RMSNorm(d_model,device=device,dtype=dtype)
+        self.lm_head=Linear(d_model,vocab_size,device=device,dtype=dtype)
     def forward(self,x:torch.Tensor,token_positions:torch.Tensor=None)->torch.Tensor:
-        x=self.embed(x)
+        x=self.token_embeddings(x)
         for layer in self.layers:
             x=layer(x,token_positions)
-        x=self.norm(x)
-        x=self.linear(x)
-        return softmax(x,-1)
+        x=self.ln_final(x)
+        return self.lm_head(x)
 
 def cross_entropy_loss(logits:torch.Tensor,targets:torch.Tensor)->torch.Tensor:
     logits_max=torch.max(logits,dim=-1,keepdim=True)[0]
     logits=logits-logits_max
-    loss=-logits[targets]+torch.log(torch.sum(torch.exp(logits),dim=-1,keepdim=True))
-    loss=torch.sum(loss,dim=0)
-    return loss
+    picked=torch.gather(logits,-1,targets.unsqueeze(-1)).squeeze(-1)
+    loss=torch.log(torch.sum(torch.exp(logits),dim=-1))-picked
+    return loss.mean()
 
 class AdamW(torch.optim.Optimizer):
-    def __init__(self,params,lr:float,weight_decay:float,beta1:float,beta2:float,eps:float):
+    def __init__(self,params,lr:float,weight_decay:float=0.0,betas:tuple[float,float]=(0.9,0.999),eps:float=1e-8):
         if lr<0:
             raise ValueError("Invalid learning rate: {}".format(lr))
-        defaults={'lr':lr,'beta1':beta1,'beta2':beta2,'eps':eps}
+        defaults={'lr':lr,'betas':tuple(betas),'eps':eps,'weight_decay':weight_decay}
         super(AdamW,self).__init__(params,defaults)
 
     def step(self,closure:Optional[Callable]=None):
         loss=None if closure is None else closure()
         for group in self.param_groups:
             lr=group['lr']
-            beta1=group['beta1']
-            beta2=group['beta2']
+            beta1,beta2=group['betas']
             eps=group['eps']
             weight_decay=group['weight_decay']
             for p in group['params']:
-                m=v=0
                 if p.grad is None:
                     continue
-                state = self.state[p]
-                t=state.get('t',0)
+                state=self.state[p]
+                if len(state)==0:
+                    state['step']=0
+                    state['exp_avg']=torch.zeros_like(p.data)
+                    state['exp_avg_sq']=torch.zeros_like(p.data)
+                t=state['step']+1
                 g=p.grad.data
+                state['exp_avg']=m=beta1*state['exp_avg']+(1-beta1)*g
+                state['exp_avg_sq']=v=beta2*state['exp_avg_sq']+(1-beta2)*g*g
                 alpha=lr*(math.sqrt(1-beta2**t)/(1-beta1**t))
                 p.data-=lr*weight_decay*p.data
-                m=beta1*m+(1-beta1)*g
-                v=beta2*v+(1-beta2)*g*g
-                p.data-=alpha*m/math.sqrt(v+eps)
-                state['t']=t+1
+                p.data-=alpha*m/(torch.sqrt(v)+eps)
+                state['step']=t
         return loss
 
 def lr_schedule(t,alpha_max,alpha_min,T_w,T_c):
     if t<T_w:
         return t*alpha_max/T_w
     elif t<=T_c:
-        return alpha_min+math.cos((t-T_w)/(T_c-T_w))*(alpha_max-alpha_min)
+        return alpha_min+0.5*(1+math.cos(math.pi*(t-T_w)/(T_c-T_w)))*(alpha_max-alpha_min)
     else:
         return alpha_min
 
-def gradient_clipping(g:torch.Tensor,M,eps:float=1e-6):
-    g_norm=torch.sum(g**2)
-    if g_norm<M:
-        return g
-    else:
-        return g*M/(g_norm+eps)
+def gradient_clipping(parameters,M:float,eps:float=1e-6):
+    grads=[p.grad for p in parameters if p.grad is not None]
+    if not grads:
+        return
+    g_norm=torch.sqrt(sum((g**2).sum() for g in grads))
+    if g_norm>=M:
+        for g in grads:
+            g.mul_(M/(g_norm+eps))
+    return g_norm
 
 def data_loading(x:np.ndarray,batch_size:int,context_length:int,device)->tuple[torch.Tensor,torch.Tensor]:
-    
+    starts=np.random.randint(0,len(x)-context_length,batch_size)
+    idx=starts[:,None]+np.arange(context_length+1)
+    seqs=torch.from_numpy(np.asarray(x[idx],dtype=np.int64)).to(device)
+    return seqs[:,:-1],seqs[:,1:]
 
+def save_checkpoint(model:torch.nn.Module,optimizer:torch.optim.Optimizer,iteration:int,out:str|os.PathLike|typing.BinaryIO|typing.IO[bytes]):
+    obj={"model":model.state_dict(),"optimizer":optimizer.state_dict(),"iteration":iteration}
+    torch.save(obj,out)
 
+def load_checkpoint(src:str|os.PathLike|typing.BinaryIO|typing.IO[bytes],model:torch.nn.Module,optimizer:torch.optim.Optimizer)->int:
+    obj=torch.load(src,map_location="cpu")
+    model.load_state_dict(obj["model"])
+    optimizer.load_state_dict(obj["optimizer"])
+    return obj["iteration"]
 
-
-
-
-
-
-
-
-
-
+def decode(model,input_ids,max_new_tokens,temperature=1.0,top_p=None,end_token_id=None):
+    was_training=model.training
+    model.eval()
+    device=next(model.parameters()).device
+    ids=list(input_ids)
+    x=torch.tensor(ids,dtype=torch.long,device=device).unsqueeze(0)
+    with torch.no_grad():
+        for _ in range(max_new_tokens):
+            logits=model(x[:,-model.context_length:])[:,-1,:].squeeze(0)
+            if temperature<=0:
+                next_id=int(torch.argmax(logits))
+            else:
+                probs=softmax(logits/temperature,-1)
+                if top_p is not None:
+                    # 在按概率降序排好的分布上把尾部概率清零再采样，最后用 idx 映射回原来的 token
+                    probs,idx=torch.sort(probs,descending=True)
+                    probs=probs*(torch.cumsum(probs,-1)-probs<top_p)
+                    probs=probs/probs.sum()
+                    next_id=int(idx[torch.multinomial(probs,1)])
+                else:
+                    next_id=int(torch.multinomial(probs,1))
+            ids.append(next_id)
+            if end_token_id is not None and next_id==end_token_id:
+                break
+            x=torch.cat([x,torch.tensor([[next_id]],device=device)],dim=1)
+    if was_training:
+        model.train()
+    return ids

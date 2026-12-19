@@ -269,3 +269,8 @@ def decode(model,input_ids,max_new_tokens,temperature=1.0,top_p=None,end_token_i
     if was_training:
         model.train()
     return ids
+
+def training_loop():
+
+
+
